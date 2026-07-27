@@ -87,7 +87,7 @@ export class Release {
           'Deleting and recreating...',
       );
 
-      // 如果删除失败，也继续抛出
+      // 1. 删除旧 release（如果失败则继续抛出）
       await this.octokit.rest.repos.deleteRelease({
         owner: this.owner,
         repo: this.repoName,
@@ -95,7 +95,23 @@ export class Release {
       });
       warning('Deleted existing immutable release');
 
-      // 重建 release（仍用 draft 模式）— 复用 doCreate
+      // 2. 删除 git tag，否则 tag_name 会被标记 "used by an immutable release"
+      try {
+        await this.octokit.rest.git.deleteRef({
+          owner: this.owner,
+          repo: this.repoName,
+          ref: `tags/${this.tag}`,
+        });
+        warning(`Deleted existing tag "${this.tag}"`);
+      } catch (tagErr: unknown) {
+        const tagHttp = tagErr as { status?: number };
+        if (tagHttp.status !== 404) throw tagErr;
+      }
+
+      // 3. 重建 tag（基于默认分支最新 commit）
+      await this.ensureTag();
+
+      // 4. 重建 release（仍用 draft 模式）
       const newId = await this.doCreate(releaseBody);
       this.releaseId = newId;
     }

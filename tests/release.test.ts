@@ -18,6 +18,7 @@ function mockOctokit() {
   const deleteRelease = vi.fn();
   const getRef = vi.fn();
   const createRef = vi.fn();
+  const deleteRef = vi.fn();
   const listReleaseAssets = vi.fn();
   const deleteReleaseAsset = vi.fn();
   const uploadReleaseAsset = vi.fn();
@@ -36,11 +37,11 @@ function mockOctokit() {
         uploadReleaseAsset,
         get: getRepo,
       },
-      git: { getRef, createRef },
+      git: { getRef, createRef, deleteRef },
     },
   } as any;
 
-  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, updateRelease, deleteRelease, getRef, createRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
+  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, updateRelease, deleteRelease, getRef, createRef, deleteRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
 }
 
 /** 让 ensureRelease 成功返回指定 releaseId（跳过真实 API 调用） */
@@ -87,7 +88,7 @@ describe('Release', () => {
     });
 
     it('should delete and recreate when existing release is immutable', async () => {
-      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease } = mockOctokit();
+      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease, deleteRef, getRef, getRepo, createRef } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
       // updateRelease 因 immutable 失败
       updateRelease.mockRejectedValue({
@@ -95,6 +96,13 @@ describe('Release', () => {
         message: 'Validation Failed: state cannot be changed when release is immutable',
       });
       deleteRelease.mockResolvedValue({});
+      deleteRef.mockResolvedValue({});
+      // ensureTag 需要的 mock：tag 已不存在（404），然后取默认分支、创建 tag ref
+      getRef
+        .mockRejectedValueOnce({ status: 404 }) // tag 不存在
+        .mockResolvedValueOnce({ data: { object: { sha: 'abc123' } } }); // 默认分支 ref
+      getRepo.mockResolvedValue({ data: { default_branch: 'main' } });
+      createRef.mockResolvedValue({});
       createRelease.mockResolvedValue({ data: { id: 99 } });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
@@ -106,6 +114,12 @@ describe('Release', () => {
       expect(deleteRelease).toHaveBeenCalledWith({
         owner: 'owner', repo: 'repo', release_id: 42,
       });
+      // 应删除 git tag（清除 tag_name 的 immutable 标记）
+      expect(deleteRef).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', ref: 'tags/v1.0.0',
+      });
+      // 应重建 tag
+      expect(createRef).toHaveBeenCalled();
       // 应创建新的 draft release
       expect(createRelease).toHaveBeenCalledWith(
         expect.objectContaining({ draft: true }),
@@ -224,7 +238,7 @@ describe('Release', () => {
     });
 
     it('should publish after immutable delete+recreate', async () => {
-      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease } = mockOctokit();
+      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease, deleteRef, getRef, getRepo, createRef } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
       // 第一次 updateRelease（转 draft）失败，第二次（publish）成功
       updateRelease
@@ -234,6 +248,12 @@ describe('Release', () => {
         })
         .mockResolvedValue({});
       deleteRelease.mockResolvedValue({});
+      deleteRef.mockResolvedValue({});
+      getRef
+        .mockRejectedValueOnce({ status: 404 }) // tag 不存在
+        .mockResolvedValueOnce({ data: { object: { sha: 'abc123' } } }); // 默认分支 ref
+      getRepo.mockResolvedValue({ data: { default_branch: 'main' } });
+      createRef.mockResolvedValue({});
       createRelease.mockResolvedValue({ data: { id: 99 } });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
@@ -251,6 +271,9 @@ describe('Release', () => {
         owner: 'owner', repo: 'repo', release_id: 99, draft: false,
       });
       expect(deleteRelease).toHaveBeenCalledTimes(1);
+      expect(deleteRef).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', ref: 'tags/v1.0.0',
+      });
     });
   });
 
