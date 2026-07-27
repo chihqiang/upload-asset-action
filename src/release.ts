@@ -18,8 +18,8 @@ export class Release {
   private repoName: string;
   private tag: string;
   private releaseId!: number;
-  /** 标记该 release 是由本 action 创建的（需后续 publish） */
-  private createdByUs = false;
+  /** 上传成功后是否需要 publish release */
+  private needsPublish = false;
 
   constructor(octokit: InstanceType<typeof GitHub>, owner: string, repoName: string, tag: string) {
     this.octokit = octokit;
@@ -29,18 +29,32 @@ export class Release {
   }
 
   /**
-   * 确保 release 存在：
+   * 确保 release 存在，且处于可上传的 draft 状态：
    * 1. 按 tag 查找已有 release
-   * 2. 没有则先创建 tag，再创建 release（以 draft 模式，上传后 publish）
+   * 2a. 已有 release 且是 draft → 可直接上传
+   * 2b. 已有 release 但已发布 → 转成 draft 以绕过 immutable 限制
+   * 3. 没有则先创建 tag，再以 draft 模式创建 release
    */
   async ensureRelease(releaseBody: string): Promise<number> {
-    const existing = await this.getRelease();
+    const existing = await this.getReleaseInfo();
     if (existing) {
-      this.releaseId = existing;
+      this.releaseId = existing.id;
+      if (!existing.draft) {
+        // 已发布的 release 不可上传，需先转回 draft
+        step('Converting existing release to draft for asset upload...');
+        await this.octokit.rest.repos.updateRelease({
+          owner: this.owner,
+          repo: this.repoName,
+          release_id: this.releaseId,
+          draft: true,
+        });
+        warning('Converted existing release to draft temporarily');
+      }
+      this.needsPublish = true;
     } else {
       await this.ensureTag();
       this.releaseId = await this.doCreate(releaseBody);
-      this.createdByUs = true;
+      this.needsPublish = true;
     }
     success(`Successfully obtained Release ID ${this.releaseId}`);
     return this.releaseId;
@@ -48,10 +62,10 @@ export class Release {
 
   /**
    * 发布 release（draft → published）
-   * 仅当 release 是由本 action 创建时才执行
+   * 若 release 原本就是 published，转回 draft 后上传再 publish，保持 final 状态一致
    */
   async publishRelease(): Promise<void> {
-    if (!this.createdByUs) return;
+    if (!this.needsPublish) return;
     step('Publishing release...');
     await this.octokit.rest.repos.updateRelease({
       owner: this.owner,
@@ -122,8 +136,8 @@ export class Release {
     success(`Created tag "${this.tag}" on ${this.owner}/${this.repoName}`);
   }
 
-  /** 按 tag 查找已有 release */
-  private async getRelease(): Promise<number | null> {
+  /** 按 tag 查找已有 release，返回 id 和 draft 状态 */
+  private async getReleaseInfo(): Promise<{ id: number; draft: boolean } | null> {
     try {
       const response = await this.octokit.rest.repos.getReleaseByTag({
         owner: this.owner,
@@ -131,7 +145,7 @@ export class Release {
         tag: this.tag,
       });
       info(`Found existing release with ID: ${response.data.id}`);
-      return response.data.id;
+      return { id: response.data.id, draft: response.data.draft ?? false };
     } catch (err: unknown) {
       const httpError = err as { status?: number };
       if (httpError.status !== 404) {
