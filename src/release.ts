@@ -18,6 +18,8 @@ export class Release {
   private repoName: string;
   private tag: string;
   private releaseId!: number;
+  /** 标记该 release 是由本 action 创建的（需后续 publish） */
+  private createdByUs = false;
 
   constructor(octokit: InstanceType<typeof GitHub>, owner: string, repoName: string, tag: string) {
     this.octokit = octokit;
@@ -29,7 +31,7 @@ export class Release {
   /**
    * 确保 release 存在：
    * 1. 按 tag 查找已有 release
-   * 2. 没有则先创建 tag，再创建 release
+   * 2. 没有则先创建 tag，再创建 release（以 draft 模式，上传后 publish）
    */
   async ensureRelease(releaseBody: string): Promise<number> {
     const existing = await this.getRelease();
@@ -38,9 +40,26 @@ export class Release {
     } else {
       await this.ensureTag();
       this.releaseId = await this.doCreate(releaseBody);
+      this.createdByUs = true;
     }
     success(`Successfully obtained Release ID ${this.releaseId}`);
     return this.releaseId;
+  }
+
+  /**
+   * 发布 release（draft → published）
+   * 仅当 release 是由本 action 创建时才执行
+   */
+  async publishRelease(): Promise<void> {
+    if (!this.createdByUs) return;
+    step('Publishing release...');
+    await this.octokit.rest.repos.updateRelease({
+      owner: this.owner,
+      repo: this.repoName,
+      release_id: this.releaseId,
+      draft: false,
+    });
+    success('Release published successfully!');
   }
 
   /** 并发上传所有文件，任一失败则终止 */
@@ -122,7 +141,7 @@ export class Release {
     }
   }
 
-  /** 创建 release，未传 release_body 时自动生成 release notes */
+  /** 创建 release，以 draft 模式创建以防止 GitHub 的不可变 release 限制 */
   private async doCreate(releaseBody: string): Promise<number> {
     let body = releaseBody;
     if (!body) {
@@ -143,7 +162,7 @@ export class Release {
       tag_name: this.tag,
       name: this.tag,
       body,
-      draft: false,
+      draft: true,
       prerelease: false,
     });
 
@@ -209,6 +228,10 @@ export class Release {
         return await fn();
       } catch (err) {
         lastError = err;
+        if ((err as { status?: number })?.status === 422) {
+          // 422 通常表示不可恢复的错误（如 immutable release），直接抛出不再重试
+          throw new Error(`上传失败（不可恢复）: ${(err as Error)?.message ?? err}`);
+        }
         warning(`Upload failed (attempt ${attempt}/${maxRetries}): ${(err as Error)?.message ?? err}`);
         if (attempt < maxRetries) {
           const delay = Math.pow(2, attempt - 1) * 1000;
