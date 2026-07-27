@@ -10,7 +10,8 @@ export interface Asset {
 }
 
 /**
- * Release 管理，负责目标仓库的 tag 创建、release 创建、文件上传
+ * Release management: ensures a release in draft state, uploads assets, then publishes.
+ * Uses draft-first approach to work around GitHub's immutable release restriction.
  */
 export class Release {
   private octokit: InstanceType<typeof GitHub>;
@@ -18,8 +19,10 @@ export class Release {
   private repoName: string;
   private tag: string;
   private releaseId!: number;
-  /** 上传成功后是否需要 publish release */
+  /** Whether the release needs to be published (draft → published) after upload */
   private needsPublish = false;
+  /** Cached list of existing release assets, fetched once to avoid N+1 API calls */
+  private existingAssets: any[] = [];
 
   constructor(octokit: InstanceType<typeof GitHub>, owner: string, repoName: string, tag: string) {
     this.octokit = octokit;
@@ -29,12 +32,12 @@ export class Release {
   }
 
   /**
-   * 确保 release 存在，且处于可上传的 draft 状态：
-   * 1. 按 tag 查找已有 release
-   * 2a. 已有 release 且是 draft → 可直接上传
-   * 2b. 已有 release 但已发布 → 尝试转成 draft
-   *     若因 immutable 失败 → 删除旧 release，重建为 draft
-   * 3. 没有则先创建 tag，再以 draft 模式创建 release
+   * Ensure a release exists and is in draft state for asset upload:
+   * 1. Look up existing release by tag
+   * 2a. Found + draft → ready to upload
+   * 2b. Found + published → try converting to draft
+   *     If immutable, throw a clear error (no destructive action)
+   * 3. Not found → ensure tag exists, then create release as draft
    */
   async ensureRelease(releaseBody: string): Promise<number> {
     const existing = await this.getReleaseInfo();
@@ -49,13 +52,14 @@ export class Release {
       this.releaseId = await this.doCreate(releaseBody);
       this.needsPublish = true;
     }
-    success(`Successfully obtained Release ID ${this.releaseId}`);
+    success(`Obtained Release ID ${this.releaseId}`);
     return this.releaseId;
   }
 
   /**
-   * 尝试将已发布的 release 转回 draft
-   * 如果 release 是 immutable（不可变），抛出清晰错误，不做破坏性操作
+   * Try to convert an existing published release back to draft.
+   * If the release is immutable (HTTP 422), throw a clear error guiding
+   * the user to use "push: tags" instead of "release: [published]".
    */
   private async tryConvertToDraft(): Promise<void> {
     step('Converting existing release to draft for asset upload...');
@@ -77,11 +81,9 @@ export class Release {
         (apiErr.message?.toLowerCase().includes('immutable') ?? false);
 
       if (!isImmutable) {
-        // 其他错误，继续抛出
         throw err;
       }
 
-      // Immutable release — 不能自动修改，给出清晰指导
       throw new Error(
         `Release ${this.releaseId} for tag "${this.tag}" is immutable and cannot be modified via API. ` +
           `This action cannot upload assets to an existing immutable release. ` +
@@ -93,9 +95,9 @@ export class Release {
   }
 
   /**
-   * 发布 release（draft → published）
-   * 若 tag 曾被 immutable release 使用导致 github API 拒绝发布，
-   * 则降级为 warning，引导用户手动发布
+   * Publish the release (draft → published).
+   * If the tag was previously used by an immutable release, GitHub may refuse to publish.
+   * In that case, fall back to warning and let the user publish manually.
    */
   async publishRelease(): Promise<void> {
     if (!this.needsPublish) return;
@@ -110,7 +112,6 @@ export class Release {
       success('Release published successfully!');
     } catch (err: unknown) {
       const apiErr = err as { status?: number; message?: string };
-      // tag_name was used by an immutable release —— GitHub 永久限制
       if (
         apiErr.status === 422 &&
         (apiErr.message?.includes('tag_name was used by an immutable release') ?? false)
@@ -123,38 +124,56 @@ export class Release {
             'instead of "release: [published]" so this action creates the release.\n' +
             `Draft release URL: https://github.com/${this.owner}/${this.repoName}/releases`,
         );
-        return; // 不抛错，让 action 继续成功
+        return;
       }
-      // 其他错误照常抛出
       throw err;
     }
   }
 
-  /** 并发上传所有文件，任一失败则终止 */
+  /**
+   * Upload all files concurrently. Returns successfully uploaded assets
+   * even if some files fail (partial success). Reports all failures via core.setFailed.
+   */
   async uploadAll(files: string[]): Promise<Asset[]> {
+    // Pre-fetch existing assets once to avoid N+1 API calls
+    const assetsResponse = await this.octokit.rest.repos.listReleaseAssets({
+      owner: this.owner,
+      repo: this.repoName,
+      release_id: this.releaseId,
+    });
+    this.existingAssets = assetsResponse.data;
+
     const results = await Promise.allSettled(
       files.map(file => this.uploadAsset(file)),
     );
 
-    const failed = results.filter(r => r.status === 'rejected');
-    if (failed.length > 0) {
-      for (const f of failed) {
-        const reason = (f as PromiseRejectedResult).reason;
-        error(`Upload failed: ${reason?.message ?? reason}`);
+    const successes: Asset[] = [];
+    const failures: string[] = [];
+
+    for (const r of results) {
+      if (r.status === 'fulfilled') {
+        successes.push(r.value);
+      } else {
+        const reason = (r as PromiseRejectedResult).reason;
+        failures.push(reason?.message ?? String(reason));
       }
-      core.setFailed(`${failed.length} file(s) failed to upload`);
-      return [];
     }
 
-    return (results as PromiseFulfilledResult<Asset>[]).map(r => r.value);
+    if (failures.length > 0) {
+      for (const msg of failures) {
+        error(`Upload failed: ${msg}`);
+      }
+      core.setFailed(`${failures.length} file(s) failed to upload`);
+    }
+
+    return successes;
   }
 
   /**
-   * 确保目标仓库存在该 tag
-   * 目标仓库可能没有该 tag，需要基于默认分支的最新 commit 创建
+   * Ensure the target repository has the tag. If not, create it
+   * based on the latest commit of the default branch.
    */
   private async ensureTag(): Promise<void> {
-    // 先检查 tag 是否已存在
     try {
       await this.octokit.rest.git.getRef({
         owner: this.owner,
@@ -166,11 +185,10 @@ export class Release {
     } catch (err: unknown) {
       const httpError = err as { status?: number };
       if (httpError.status !== 404) {
-        throw new Error(`检查 tag 失败: ${(err as Error)?.message ?? err}`);
+        throw new Error(`Failed to check tag: ${(err as Error)?.message ?? err}`);
       }
     }
 
-    // 取目标仓库默认分支的最新 commit 来打 tag
     step(`Creating tag "${this.tag}" on ${this.owner}/${this.repoName}...`);
     const { data: repo } = await this.octokit.rest.repos.get({
       owner: this.owner,
@@ -190,7 +208,7 @@ export class Release {
     success(`Created tag "${this.tag}" on ${this.owner}/${this.repoName}`);
   }
 
-  /** 按 tag 查找已有 release，返回 id 和 draft 状态 */
+  /** Look up an existing release by tag; returns null if not found */
   private async getReleaseInfo(): Promise<{ id: number; draft: boolean } | null> {
     try {
       const response = await this.octokit.rest.repos.getReleaseByTag({
@@ -203,13 +221,13 @@ export class Release {
     } catch (err: unknown) {
       const httpError = err as { status?: number };
       if (httpError.status !== 404) {
-        throw new Error(`获取 release 失败: ${(err as Error)?.message ?? err}`);
+        throw new Error(`Failed to get release: ${(err as Error)?.message ?? err}`);
       }
       return null;
     }
   }
 
-  /** 创建 release，以 draft 模式创建以防止 GitHub 的不可变 release 限制 */
+  /** Create a new release in draft mode (to avoid GitHub's immutable release restriction) */
   private async doCreate(releaseBody: string): Promise<number> {
     let body = releaseBody;
     if (!body) {
@@ -238,7 +256,7 @@ export class Release {
     return response.data.id;
   }
 
-  /** 上传单个文件，先清理同名 asset，失败时指数退避重试 */
+  /** Upload a single file: delete existing asset with same name, then upload with retry */
   private async uploadAsset(filePath: string): Promise<Asset> {
     const baseName = path.basename(filePath);
 
@@ -248,14 +266,10 @@ export class Release {
 
     step(`Checking existing assets: ${baseName}`);
 
-    // 查找同名 asset 并删除
-    const assetsResponse = await this.octokit.rest.repos.listReleaseAssets({
-      owner: this.owner,
-      repo: this.repoName,
-      release_id: this.releaseId,
-    });
-
-    const existingAsset = assetsResponse.data.find(asset => asset.name === baseName);
+    // Use cached assets (fetched once in uploadAll)
+    const existingAsset = this.existingAssets.find(
+      (asset: any) => asset.name === baseName,
+    );
 
     if (existingAsset) {
       await this.octokit.rest.repos.deleteReleaseAsset({
@@ -290,7 +304,7 @@ export class Release {
     return asset;
   }
 
-  /** 指数退避重试（1s → 2s → 4s），最多 3 次 */
+  /** Exponential backoff retry (1s → 2s → 4s), max 3 attempts. HTTP 422 is not retried. */
   private async withRetry<T>(
     fn: () => Promise<T>,
     maxRetries = 3,
@@ -302,9 +316,8 @@ export class Release {
       } catch (err) {
         lastError = err;
         if ((err as { status?: number })?.status === 422) {
-          // 422 通常表示不可恢复的错误（如 immutable release），直接抛出不再重试
           throw new Error(
-            `上传失败（不可恢复）: ${(err as Error)?.message ?? err}`,
+            `Upload failed (non-retriable HTTP 422): ${(err as Error)?.message ?? err}`,
           );
         }
         warning(
@@ -317,7 +330,7 @@ export class Release {
       }
     }
     throw new Error(
-      `上传失败，已重试 ${maxRetries} 次: ${(lastError as Error)?.message ?? lastError}`,
+      `Upload failed after ${maxRetries} retries: ${(lastError as Error)?.message ?? lastError}`,
     );
   }
 }

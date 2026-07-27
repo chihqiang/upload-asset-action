@@ -19,9 +19,6 @@ inputs:
     description: 'Release description body (optional)'
     required: false
     
-env:
-  GITHUB_TOKEN: "As provided by Github Actions"
-
 outputs:
   id:
     description: "Release ID"

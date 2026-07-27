@@ -297,8 +297,7 @@ describe('Release', () => {
     it('should delete multiple existing assets before upload', async () => {
       const { octokit, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset } = mockOctokit();
       listReleaseAssets
-        .mockResolvedValueOnce({ data: [{ id: 1, name: 'a.txt' }] })
-        .mockResolvedValueOnce({ data: [{ id: 2, name: 'b.txt' }] });
+        .mockResolvedValue({ data: [{ id: 1, name: 'a.txt' }, { id: 2, name: 'b.txt' }] });
       uploadReleaseAsset
         .mockResolvedValueOnce({ data: { name: 'a.txt', browser_download_url: 'https://example.com/a.txt' } })
         .mockResolvedValueOnce({ data: { name: 'b.txt', browser_download_url: 'https://example.com/b.txt' } });

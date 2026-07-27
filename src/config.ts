@@ -1,8 +1,19 @@
 import * as core from '@actions/core';
-import { error, warning } from './log';
+import { warning } from './log';
 
 /**
- * 配置类，从 GitHub Actions 输入和环境变量读取参数
+ * Error indicating the action should exit gracefully (not a failure).
+ * Used when the workflow event is a branch push (not a tag push).
+ */
+export class SkipError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SkipError';
+  }
+}
+
+/**
+ * Config reads and validates GitHub Actions inputs and environment variables.
  */
 export class Config {
   readonly token: string;
@@ -13,7 +24,6 @@ export class Config {
   readonly ref: string;
 
   constructor() {
-    // 从 input 或环境变量读取
     this.token = core.getInput('token') || process.env.GITHUB_TOKEN || '';
     this.tag = core.getInput('tag') || process.env.GITHUB_REF_NAME || '';
     this.repo = core.getInput('repo') || process.env.GITHUB_REPOSITORY || '';
@@ -22,28 +32,28 @@ export class Config {
     this.ref = process.env.GITHUB_REF || '';
   }
 
-  /** 校验 token 必填 */
+  /** Validate that a token is provided */
   validate(): void {
     if (!this.token) {
-      core.setFailed('token is required. Please set it via input or GITHUB_TOKEN environment variable');
-      process.exit(1);
+      throw new Error('GitHub token is required. Provide it via the "token" input or GITHUB_TOKEN environment variable');
     }
   }
 
-  /** 校验事件类型，仅支持 release 和 tag push */
+  /** Validate event type — only supports "release" and tag pushes */
   validateEvent(): void {
     if (this.eventName !== 'release' && this.eventName !== 'push') {
-      error(`Must be triggered by a 'release' or 'push' event, the current event is: ${this.eventName}`);
-      process.exit(1);
+      throw new Error(
+        `This action must be triggered by a 'release' or 'push' event. Current event: ${this.eventName}`,
+      );
     }
 
     if (this.eventName === 'push' && !this.ref.startsWith('refs/tags/')) {
-      warning('Push event is not a tag push, skip uploading');
-      process.exit(0);
+      warning('Push event is not a tag push, skipping upload');
+      throw new SkipError('Skipping upload: push event is not a tag push');
     }
   }
 
-  /** 解析 owner/repo 格式 */
+  /** Parse "owner/repo" format into a tuple */
   parseRepo(): [owner: string, repoName: string] {
     const parts = this.repo.split('/');
     if (parts.length !== 2) {

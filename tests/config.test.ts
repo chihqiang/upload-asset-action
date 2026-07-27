@@ -65,10 +65,7 @@ describe('Config', () => {
     vi.mocked(core.getInput).mockReturnValue('');
 
     const config = new Config();
-    expect(() => config.validate()).toThrow();
-    expect(core.setFailed).toHaveBeenCalledWith(
-      expect.stringContaining('token')
-    );
+    expect(() => config.validate()).toThrow('token is required');
   });
 
   it('should pass validate with token', () => {
