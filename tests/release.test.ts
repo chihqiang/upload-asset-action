@@ -212,20 +212,22 @@ describe('Release', () => {
       });
     });
 
-    it('should throw on immutable release, not publish', async () => {
+    it('should warn on tag_name immutable error instead of throwing', async () => {
       const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
-      updateRelease.mockRejectedValue({
-        status: 422,
-        message: 'state cannot be changed when release is immutable',
-      });
+      // updateRelease 转 draft 成功
+      updateRelease
+        .mockResolvedValueOnce({}) // 转 draft 成功
+        .mockRejectedValueOnce({  // publish 失败 - tag_name immutable
+          status: 422,
+          message: 'Validation Failed: tag_name was used by an immutable release',
+        });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
-      await expect(release.ensureRelease('body')).rejects.toThrow('immutable');
-
-      // publishRelease 不应执行
-      await release.publishRelease();
-      expect(updateRelease).toHaveBeenCalledTimes(1); // 仅转 draft 那次
+      await release.ensureRelease('body');
+      // publishRelease 不应抛出，降级为 warning
+      await expect(release.publishRelease()).resolves.toBeUndefined();
+      expect(updateRelease).toHaveBeenCalledTimes(2);
     });
   });
 

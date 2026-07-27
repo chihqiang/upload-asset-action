@@ -94,17 +94,40 @@ export class Release {
 
   /**
    * 发布 release（draft → published）
+   * 若 tag 曾被 immutable release 使用导致 github API 拒绝发布，
+   * 则降级为 warning，引导用户手动发布
    */
   async publishRelease(): Promise<void> {
     if (!this.needsPublish) return;
     step('Publishing release...');
-    await this.octokit.rest.repos.updateRelease({
-      owner: this.owner,
-      repo: this.repoName,
-      release_id: this.releaseId,
-      draft: false,
-    });
-    success('Release published successfully!');
+    try {
+      await this.octokit.rest.repos.updateRelease({
+        owner: this.owner,
+        repo: this.repoName,
+        release_id: this.releaseId,
+        draft: false,
+      });
+      success('Release published successfully!');
+    } catch (err: unknown) {
+      const apiErr = err as { status?: number; message?: string };
+      // tag_name was used by an immutable release —— GitHub 永久限制
+      if (
+        apiErr.status === 422 &&
+        (apiErr.message?.includes('tag_name was used by an immutable release') ?? false)
+      ) {
+        warning(
+          `Assets uploaded to draft release ${this.releaseId}, but GitHub refuses ` +
+            'to publish it because the tag was previously used by an immutable release.\n' +
+            'Please go to the repository releases page and manually publish the draft.\n' +
+            'To avoid this issue in future, trigger your workflow on "push: tags" ' +
+            'instead of "release: [published]" so this action creates the release.\n' +
+            `Draft release URL: https://github.com/${this.owner}/${this.repoName}/releases`,
+        );
+        return; // 不抛错，让 action 继续成功
+      }
+      // 其他错误照常抛出
+      throw err;
+    }
   }
 
   /** 并发上传所有文件，任一失败则终止 */
