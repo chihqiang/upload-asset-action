@@ -14,6 +14,7 @@ function mockOctokit() {
   const getReleaseByTag = vi.fn();
   const generateReleaseNotes = vi.fn();
   const createRelease = vi.fn();
+  const updateRelease = vi.fn();
   const getRef = vi.fn();
   const createRef = vi.fn();
   const listReleaseAssets = vi.fn();
@@ -27,6 +28,7 @@ function mockOctokit() {
         getReleaseByTag,
         generateReleaseNotes,
         createRelease,
+        updateRelease,
         listReleaseAssets,
         deleteReleaseAsset,
         uploadReleaseAsset,
@@ -36,13 +38,13 @@ function mockOctokit() {
     },
   } as any;
 
-  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, getRef, createRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
+  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, updateRelease, getRef, createRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
 }
 
 /** 让 ensureRelease 成功返回指定 releaseId（跳过真实 API 调用） */
 async function setupRelease(octokit: any, releaseId = 100) {
   const { getReleaseByTag } = octokit.rest.repos;
-  getReleaseByTag.mockResolvedValue({ data: { id: releaseId } });
+  getReleaseByTag.mockResolvedValue({ data: { id: releaseId, draft: false } });
 }
 
 beforeEach(() => {
@@ -53,7 +55,7 @@ describe('Release', () => {
   describe('ensureRelease', () => {
     it('should return existing release ID', async () => {
       const { octokit, getReleaseByTag } = mockOctokit();
-      getReleaseByTag.mockResolvedValue({ data: { id: 42 } });
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
       const id = await release.ensureRelease('my body');
@@ -83,7 +85,7 @@ describe('Release', () => {
       });
       expect(createRelease).toHaveBeenCalledWith({
         owner: 'owner', repo: 'repo', tag_name: 'v1.0.0', name: 'v1.0.0',
-        body: 'my body', draft: false, prerelease: false,
+        body: 'my body', draft: true, prerelease: false,
       });
     });
 
@@ -115,6 +117,65 @@ describe('Release', () => {
       expect(createRelease).toHaveBeenCalledWith(
         expect.objectContaining({ body: 'auto notes' })
       );
+    });
+
+    it('should set createdByUs when creating new release', async () => {
+      const { octokit, getReleaseByTag, getRef, createRelease } = mockOctokit();
+      getReleaseByTag.mockRejectedValue({ status: 404 });
+      getRef.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 88 } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+
+      // createdByUs 为 true，publishRelease 应该执行 updateRelease
+      const { updateRelease } = octokit.rest.repos;
+      await release.publishRelease();
+      expect(updateRelease).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not set createdByUs when release already exists', async () => {
+      const { octokit, getReleaseByTag } = mockOctokit();
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+
+      // createdByUs 为 false，publishRelease 不应调用 updateRelease
+      const { updateRelease } = octokit.rest.repos;
+      await release.publishRelease();
+      expect(updateRelease).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('publishRelease', () => {
+    it('should call updateRelease to publish the release', async () => {
+      const { octokit, getReleaseByTag, getRef, createRelease, updateRelease } = mockOctokit();
+      getReleaseByTag.mockRejectedValue({ status: 404 });
+      getRef.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 99 } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+      await release.publishRelease();
+
+      expect(updateRelease).toHaveBeenCalledWith({
+        owner: 'owner',
+        repo: 'repo',
+        release_id: 99,
+        draft: false,
+      });
+    });
+
+    it('should be a no-op if release was not created by us', async () => {
+      const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+      await release.publishRelease();
+
+      expect(updateRelease).not.toHaveBeenCalled();
     });
   });
 
@@ -193,6 +254,21 @@ describe('Release', () => {
       const assets = await release.uploadAll(['file.txt']);
       expect(assets).toHaveLength(1);
       expect(uploadReleaseAsset).toHaveBeenCalledTimes(2);
+    });
+
+    it('should throw immediately on 422 without retry', async () => {
+      const { octokit, listReleaseAssets, uploadReleaseAsset } = mockOctokit();
+      listReleaseAssets.mockResolvedValue({ data: [] });
+      uploadReleaseAsset.mockRejectedValue({ status: 422, message: 'Cannot upload assets to an immutable release.' });
+
+      await setupRelease(octokit);
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+
+      const assets = await release.uploadAll(['file.txt']);
+      expect(assets).toHaveLength(0);
+      // Should only have been called once (no retry on 422)
+      expect(uploadReleaseAsset).toHaveBeenCalledTimes(1);
     });
   });
 });
