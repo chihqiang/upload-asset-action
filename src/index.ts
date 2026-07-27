@@ -49,7 +49,10 @@ async function main(): Promise<void> {
     const assets = await release.uploadAll(files);
     if (assets.length === 0) return;
 
-    // 6. 输出文件列表和下载地址
+    // 6. 发布 release（从 draft 切换为 published）
+    await release.publishRelease();
+
+    // 7. 输出文件列表和下载地址
     const fileNames = assets.map(a => a.name);
     const downloadUrls = assets.map(a => a.browser_download_url);
     core.setOutput('files', fileNames.join('\n'));

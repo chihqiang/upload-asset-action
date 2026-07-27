@@ -11,6 +11,7 @@ A GitHub Action that uploads assets to a GitHub release, with support for cross-
 - Supports **glob patterns** (e.g., `*.sha256`, `dist/**`)
 - Deletes existing assets with the same name to avoid duplication errors
 - **Retries failed uploads** with exponential backoff (3 attempts)
+- **Handles immutable releases** — creates releases as drafts, uploads assets, then publishes to avoid GitHub's immutable release restriction
 - Outputs release ID, file list, and download URLs
 - Built with TypeScript for better type safety and maintainability
 
@@ -46,12 +47,15 @@ If you use a PAT (Personal Access Token) with `repo` scope, permissions are not 
 
 ### Example workflow
 
+> **Important**: GitHub enforces [immutable releases](https://docs.github.com/en/repositories/releasing-projects/managing-releases-in-a-repository) — once a release is published, assets cannot be uploaded to it. This action automatically creates releases as drafts, uploads assets, then publishes them to comply with this restriction. Therefore, trigger your workflow on **tag pushes** (`push: tags`) so this action creates the release, rather than on `release: [published]`.
+
 ```yaml
 name: Upload Release Assets
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*'
 
 jobs:
   upload:
