@@ -62,7 +62,6 @@ async function main(): Promise<void> {
       return;
     }
     const message = (err as Error)?.message ?? err;
-    error(String(message));
     core.setFailed(String(message));
   }
 }

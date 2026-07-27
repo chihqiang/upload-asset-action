@@ -32,25 +32,31 @@ export class Release {
   }
 
   /**
-   * Ensure a release exists and is in draft state for asset upload:
-   * 1. Look up existing release by tag
-   * 2a. Found + draft → ready to upload
-   * 2b. Found + published → try converting to draft
-   *     If immutable, throw a clear error (no destructive action)
-   * 3. Not found → check if immutable releases are enabled
-   *     If enabled, throw a clear error guiding user to use tag push events
-   * 4. Otherwise → ensure tag exists, then create release as draft
+   * Ensure a release exists and is in draft state for asset upload.
+   *
+   * Flow:
+   * 1. Check immutable releases setting upfront (affects all paths)
+   * 2. Look up existing release by tag
+   * 3a. Found + draft → ready to upload
+   * 3b. Found + published + immutable enabled → delete and recreate as draft
+   * 3c. Found + published + immutable disabled → convert back to draft
+   * 4. Not found → ensure tag exists, then create release as draft
    */
   async ensureRelease(releaseBody: string): Promise<number> {
+    const immutableEnabled = await this.isImmutableReleasesEnabled();
+
     const existing = await this.getReleaseInfo();
     if (existing) {
       this.releaseId = existing.id;
       if (!existing.draft) {
-        await this.tryConvertToDraft();
+        if (immutableEnabled) {
+          await this.deleteAndRecreate(releaseBody);
+        } else {
+          await this.tryConvertToDraft();
+        }
       }
       this.needsPublish = true;
     } else {
-      await this.checkImmutableReleases();
       await this.ensureTag();
       this.releaseId = await this.doCreate(releaseBody);
       this.needsPublish = true;
@@ -62,17 +68,15 @@ export class Release {
   /**
    * Check if immutable releases are enabled for this repository.
    * Uses GET /repos/{owner}/{repo}/immutable-releases endpoint.
-   * If enabled, throws a user-friendly error guiding them to use tag push events.
-   * If the API call fails (permission, network, etc.), logs a warning and continues.
+   * Returns false if the setting is not enabled or if the API call fails.
    */
-  private async checkImmutableReleases(): Promise<void> {
-    let immutableEnabled = false;
+  private async isImmutableReleasesEnabled(): Promise<boolean> {
     try {
       const { data } = await this.octokit.request(
         'GET /repos/{owner}/{repo}/immutable-releases',
         { owner: this.owner, repo: this.repoName },
       );
-      immutableEnabled = data.enabled === true;
+      return data.enabled === true;
     } catch (err: unknown) {
       // 404 means the setting is not enabled; any other error (permission, network)
       // should not block the action — warn and continue
@@ -80,66 +84,50 @@ export class Release {
       if (httpError.status !== 404) {
         warning(
           `Unable to check immutable releases setting: ${httpError.message ?? err}. ` +
-          'Proceeding with release creation.',
+          'Proceeding without immutable release awareness.',
         );
       }
-      return;
+      return false;
     }
+  }
 
-    if (immutableEnabled) {
-      throw new Error(
-        `This repository has immutable releases enabled. ` +
-        `Creating a new release via the API is not permitted because once published, ` +
-        `the release and its assets cannot be modified or re-uploaded. ` +
-        `\n\n` +
-        `Please change your workflow to trigger on "push: tags" events so that GitHub ` +
-        `automatically creates the release from the tag, then run this action again ` +
-        `to upload assets. ` +
-        `\n\n` +
-        `Alternatively, manually create a draft release on GitHub at:\n` +
-        `https://github.com/${this.owner}/${this.repoName}/releases/new?tag=${this.tag}\n` +
-        `and re-run this workflow.`,
-      );
-    }
+  /**
+   * Delete the existing published release and recreate as draft.
+   * Used when immutable releases are enabled and the existing release
+   * cannot be modified via the API.
+   */
+  private async deleteAndRecreate(releaseBody: string): Promise<void> {
+    warning(
+      `Release ${this.releaseId} for tag "${this.tag}" is immutable. ` +
+      'Deleting and recreating as draft for asset upload...',
+    );
+    await this.octokit.rest.repos.deleteRelease({
+      owner: this.owner,
+      repo: this.repoName,
+      release_id: this.releaseId,
+    });
+    success(`Deleted immutable release ${this.releaseId}`);
+
+    // Tag already exists from the deleted release; create new draft
+    this.releaseId = await this.doCreate(releaseBody);
+    success(`Created new draft release ${this.releaseId} for tag "${this.tag}"`);
   }
 
 
   /**
    * Try to convert an existing published release back to draft.
-   * If the release is immutable (HTTP 422), throw a clear error guiding
-   * the user to use "push: tags" instead of "release: [published]".
+   * On failure, the original API error propagates so callers can
+   * inspect status/message for immutable-release handling.
    */
   private async tryConvertToDraft(): Promise<void> {
     step('Converting existing release to draft for asset upload...');
-    try {
-      await this.octokit.rest.repos.updateRelease({
-        owner: this.owner,
-        repo: this.repoName,
-        release_id: this.releaseId,
-        draft: true,
-      });
-      warning('Converted existing release to draft temporarily');
-    } catch (err: unknown) {
-      const apiErr = err as {
-        status?: number;
-        message?: string;
-      };
-      const isImmutable =
-        apiErr.status === 422 &&
-        (apiErr.message?.toLowerCase().includes('immutable') ?? false);
-
-      if (!isImmutable) {
-        throw err;
-      }
-
-      throw new Error(
-        `Release ${this.releaseId} for tag "${this.tag}" is immutable and cannot be modified via API. ` +
-          `This action cannot upload assets to an existing immutable release. ` +
-          `Please change your workflow to trigger on "push: tags" instead of "release: [published]", ` +
-          `so this action creates the release from scratch. ` +
-          `Alternatively, manually delete the existing release for tag "${this.tag}" and re-run.`,
-      );
-    }
+    await this.octokit.rest.repos.updateRelease({
+      owner: this.owner,
+      repo: this.repoName,
+      release_id: this.releaseId,
+      draft: true,
+    });
+    warning('Converted existing release to draft temporarily');
   }
 
   /**

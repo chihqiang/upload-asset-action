@@ -22,7 +22,9 @@ function mockOctokit() {
   const listReleaseAssets = vi.fn();
   const deleteReleaseAsset = vi.fn();
   const uploadReleaseAsset = vi.fn();
-  const request = vi.fn();
+  // Default: immutable releases not enabled (404). Tests that need it enabled
+  // can override with request.mockResolvedValue({ data: { enabled: true } })
+  const request = vi.fn().mockRejectedValue({ status: 404 });
   const getRepo = vi.fn();
 
   const octokit = {
@@ -89,24 +91,56 @@ describe('Release', () => {
       });
     });
 
-    it('should throw a clear error when existing release is immutable', async () => {
-      const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
+    it('should delete immutable release and recreate as draft', async () => {
+      const { octokit, getReleaseByTag, request, updateRelease, deleteRelease, createRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
-      updateRelease.mockRejectedValue({
-        status: 422,
-        message: 'Validation Failed: state cannot be changed when release is immutable',
-      });
+      request.mockResolvedValue({ data: { enabled: true, enforced_by_owner: false } });
+      deleteRelease.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 99 } });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
-      await expect(release.ensureRelease('my body')).rejects.toThrow(
-        'immutable',
+      const id = await release.ensureRelease('my body');
+
+      // Should return the new release ID (recreated)
+      expect(id).toBe(99);
+      // Should NOT attempt to convert to draft (immutable known upfront)
+      expect(updateRelease).not.toHaveBeenCalled();
+      // Should have deleted the old immutable release
+      expect(deleteRelease).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', release_id: 42,
+      });
+      // Should have created a new draft release
+      expect(createRelease).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', tag_name: 'v1.0.0', name: 'v1.0.0',
+        body: 'my body', draft: true, prerelease: false,
+      });
+    });
+
+    it('should proceed when immutable releases are enabled and no release exists', async () => {
+      const { octokit, getReleaseByTag, request, getRef, createRelease } = mockOctokit();
+      getReleaseByTag.mockRejectedValue({ status: 404 });
+      request.mockResolvedValue({ data: { enabled: true, enforced_by_owner: false } });
+      getRef.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 77 } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      const id = await release.ensureRelease('my body');
+
+      // Should proceed to create a new draft (immutable only blocks modifying published releases)
+      expect(id).toBe(77);
+      expect(request).toHaveBeenCalledWith(
+        'GET /repos/{owner}/{repo}/immutable-releases',
+        expect.objectContaining({ owner: 'owner', repo: 'repo' }),
       );
+      expect(createRelease).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', tag_name: 'v1.0.0', name: 'v1.0.0',
+        body: 'my body', draft: true, prerelease: false,
+      });
     });
 
     it('should create tag and release when release does not exist', async () => {
-      const { octokit, getReleaseByTag, getRef, getRepo, createRef, createRelease, request } = mockOctokit();
+      const { octokit, getReleaseByTag, getRef, getRepo, createRef, createRelease } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockRejectedValue({ status: 404 }); // immutable-releases not enabled
       getRef
         .mockRejectedValueOnce({ status: 404 }) // tag does not exist
         .mockResolvedValueOnce({ data: { object: { sha: 'abc123' } } }); // default branch ref
@@ -127,20 +161,6 @@ describe('Release', () => {
       });
     });
 
-    it('should throw a clear error when immutable releases are enabled', async () => {
-      const { octokit, getReleaseByTag, request } = mockOctokit();
-      getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockResolvedValue({ data: { enabled: true, enforced_by_owner: false } });
-
-      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
-      await expect(release.ensureRelease('my body')).rejects.toThrow(
-        'immutable releases enabled',
-      );
-      expect(request).toHaveBeenCalledWith(
-        'GET /repos/{owner}/{repo}/immutable-releases',
-        expect.objectContaining({ owner: 'owner', repo: 'repo' }),
-      );
-    });
     it('should proceed when immutable-releases API fails with network error', async () => {
       const { octokit, getReleaseByTag, request, getRef, createRelease } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
@@ -155,9 +175,8 @@ describe('Release', () => {
     });
 
     it('should not create tag if it already exists', async () => {
-      const { octokit, getReleaseByTag, getRef, createRef, createRelease, request } = mockOctokit();
+      const { octokit, getReleaseByTag, getRef, createRef, createRelease } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockRejectedValue({ status: 404 }); // immutable-releases not enabled
       getRef.mockResolvedValue({}); // tag already exists
       createRelease.mockResolvedValue({ data: { id: 77 } });
 
@@ -169,9 +188,8 @@ describe('Release', () => {
     });
 
     it('should generate release notes when body is empty', async () => {
-      const { octokit, getReleaseByTag, generateReleaseNotes, createRelease, getRef, request } = mockOctokit();
+      const { octokit, getReleaseByTag, generateReleaseNotes, createRelease, getRef } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockRejectedValue({ status: 404 }); // immutable-releases not enabled
       getRef.mockResolvedValue({});
       generateReleaseNotes.mockResolvedValue({ data: { body: 'auto notes' } });
       createRelease.mockResolvedValue({ data: { id: 55 } });
@@ -196,9 +214,8 @@ describe('Release', () => {
     });
 
     it('should set needsPublish=true for newly created release', async () => {
-      const { octokit, getReleaseByTag, getRef, createRelease, updateRelease, request } = mockOctokit();
+      const { octokit, getReleaseByTag, getRef, createRelease, updateRelease } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockRejectedValue({ status: 404 }); // immutable-releases not enabled
       getRef.mockResolvedValue({});
       createRelease.mockResolvedValue({ data: { id: 88 } });
 
@@ -266,9 +283,8 @@ describe('Release', () => {
 
   describe('publishRelease', () => {
     it('should call updateRelease to publish the release', async () => {
-      const { octokit, getReleaseByTag, getRef, createRelease, updateRelease, request } = mockOctokit();
+      const { octokit, getReleaseByTag, getRef, createRelease, updateRelease } = mockOctokit();
       getReleaseByTag.mockRejectedValue({ status: 404 });
-      request.mockRejectedValue({ status: 404 }); // immutable-releases not enabled
       getRef.mockResolvedValue({});
       createRelease.mockResolvedValue({ data: { id: 99 } });
 
