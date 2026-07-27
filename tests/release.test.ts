@@ -15,6 +15,7 @@ function mockOctokit() {
   const generateReleaseNotes = vi.fn();
   const createRelease = vi.fn();
   const updateRelease = vi.fn();
+  const deleteRelease = vi.fn();
   const getRef = vi.fn();
   const createRef = vi.fn();
   const listReleaseAssets = vi.fn();
@@ -29,6 +30,7 @@ function mockOctokit() {
         generateReleaseNotes,
         createRelease,
         updateRelease,
+        deleteRelease,
         listReleaseAssets,
         deleteReleaseAsset,
         uploadReleaseAsset,
@@ -38,7 +40,7 @@ function mockOctokit() {
     },
   } as any;
 
-  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, updateRelease, getRef, createRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
+  return { octokit, getReleaseByTag, generateReleaseNotes, createRelease, updateRelease, deleteRelease, getRef, createRef, listReleaseAssets, deleteReleaseAsset, uploadReleaseAsset, getRepo };
 }
 
 /** 让 ensureRelease 成功返回指定 releaseId（跳过真实 API 调用） */
@@ -67,7 +69,7 @@ describe('Release', () => {
       });
     });
 
-    it('should convert existing published release to draft', async () => {
+    it('should convert existing published release to draft successfully', async () => {
       const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
       updateRelease.mockResolvedValue({});
@@ -82,6 +84,32 @@ describe('Release', () => {
         release_id: 42,
         draft: true,
       });
+    });
+
+    it('should delete and recreate when existing release is immutable', async () => {
+      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease } = mockOctokit();
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
+      // updateRelease 因 immutable 失败
+      updateRelease.mockRejectedValue({
+        status: 422,
+        message: 'Validation Failed: state cannot be changed when release is immutable',
+      });
+      deleteRelease.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 99 } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      const id = await release.ensureRelease('my body');
+
+      // 应得到新的 release ID
+      expect(id).toBe(99);
+      // 应删除旧的 immutable release
+      expect(deleteRelease).toHaveBeenCalledWith({
+        owner: 'owner', repo: 'repo', release_id: 42,
+      });
+      // 应创建新的 draft release
+      expect(createRelease).toHaveBeenCalledWith(
+        expect.objectContaining({ draft: true }),
+      );
     });
 
     it('should create tag and release when release does not exist', async () => {
@@ -133,8 +161,17 @@ describe('Release', () => {
       expect(id).toBe(55);
       expect(generateReleaseNotes).toHaveBeenCalled();
       expect(createRelease).toHaveBeenCalledWith(
-        expect.objectContaining({ body: 'auto notes' })
+        expect.objectContaining({ body: 'auto notes' }),
       );
+    });
+
+    it('should re-throw non-immutable update errors', async () => {
+      const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
+      updateRelease.mockRejectedValue(new Error('network error'));
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await expect(release.ensureRelease('body')).rejects.toThrow('network error');
     });
 
     it('should set needsPublish=true for newly created release', async () => {
@@ -148,11 +185,11 @@ describe('Release', () => {
       await release.publishRelease();
 
       expect(updateRelease).toHaveBeenCalledWith(
-        expect.objectContaining({ draft: false })
+        expect.objectContaining({ draft: false }),
       );
     });
 
-    it('should set needsPublish=true for existing published release (after conversion)', async () => {
+    it('should set needsPublish=true for existing published release', async () => {
       const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
       updateRelease.mockResolvedValue({});
@@ -161,7 +198,7 @@ describe('Release', () => {
       await release.ensureRelease('body');
       await release.publishRelease();
 
-      // updateRelease 应被调用两次：先转 draft，后 publish
+      // updateRelease 应为两次：先转 draft (+1)，后 publish (+1)
       expect(updateRelease).toHaveBeenCalledTimes(2);
       expect(updateRelease).toHaveBeenNthCalledWith(1, {
         owner: 'owner', repo: 'repo', release_id: 42, draft: true,
@@ -179,11 +216,41 @@ describe('Release', () => {
       await release.ensureRelease('body');
       await release.publishRelease();
 
-      // updateRelease 只被调用一次（publish），没有先转 draft
+      // updateRelease 只被 publish 调用一次
       expect(updateRelease).toHaveBeenCalledTimes(1);
       expect(updateRelease).toHaveBeenCalledWith({
         owner: 'owner', repo: 'repo', release_id: 42, draft: false,
       });
+    });
+
+    it('should publish after immutable delete+recreate', async () => {
+      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease } = mockOctokit();
+      getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
+      // 第一次 updateRelease（转 draft）失败，第二次（publish）成功
+      updateRelease
+        .mockRejectedValueOnce({
+          status: 422,
+          message: 'state cannot be changed when release is immutable',
+        })
+        .mockResolvedValue({});
+      deleteRelease.mockResolvedValue({});
+      createRelease.mockResolvedValue({ data: { id: 99 } });
+
+      const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
+      await release.ensureRelease('body');
+      await release.publishRelease();
+
+      // updateRelease 被调用两次：转 draft（失败），publish 新 release（成功）
+      expect(updateRelease).toHaveBeenCalledTimes(2);
+      // 第一次尝试转 draft（失败，触发 delete+recreate）
+      expect(updateRelease).toHaveBeenNthCalledWith(1, {
+        owner: 'owner', repo: 'repo', release_id: 42, draft: true,
+      });
+      // 第二次 publish 新的 release
+      expect(updateRelease).toHaveBeenNthCalledWith(2, {
+        owner: 'owner', repo: 'repo', release_id: 99, draft: false,
+      });
+      expect(deleteRelease).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -196,8 +263,6 @@ describe('Release', () => {
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
       await release.ensureRelease('body');
-
-      // publish
       await release.publishRelease();
 
       expect(updateRelease).toHaveBeenCalledWith({
@@ -297,7 +362,6 @@ describe('Release', () => {
 
       const assets = await release.uploadAll(['file.txt']);
       expect(assets).toHaveLength(0);
-      // Should only have been called once (no retry on 422)
       expect(uploadReleaseAsset).toHaveBeenCalledTimes(1);
     });
   });

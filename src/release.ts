@@ -32,7 +32,8 @@ export class Release {
    * 确保 release 存在，且处于可上传的 draft 状态：
    * 1. 按 tag 查找已有 release
    * 2a. 已有 release 且是 draft → 可直接上传
-   * 2b. 已有 release 但已发布 → 转成 draft 以绕过 immutable 限制
+   * 2b. 已有 release 但已发布 → 尝试转成 draft
+   *     若因 immutable 失败 → 删除旧 release，重建为 draft
    * 3. 没有则先创建 tag，再以 draft 模式创建 release
    */
   async ensureRelease(releaseBody: string): Promise<number> {
@@ -40,15 +41,7 @@ export class Release {
     if (existing) {
       this.releaseId = existing.id;
       if (!existing.draft) {
-        // 已发布的 release 不可上传，需先转回 draft
-        step('Converting existing release to draft for asset upload...');
-        await this.octokit.rest.repos.updateRelease({
-          owner: this.owner,
-          repo: this.repoName,
-          release_id: this.releaseId,
-          draft: true,
-        });
-        warning('Converted existing release to draft temporarily');
+        await this.tryConvertToDraft(releaseBody);
       }
       this.needsPublish = true;
     } else {
@@ -61,8 +54,55 @@ export class Release {
   }
 
   /**
+   * 尝试将已发布的 release 转回 draft
+   * 如果 release 是 immutable（不可变），删除并重建
+   */
+  private async tryConvertToDraft(releaseBody: string): Promise<void> {
+    step('Converting existing release to draft for asset upload...');
+    try {
+      await this.octokit.rest.repos.updateRelease({
+        owner: this.owner,
+        repo: this.repoName,
+        release_id: this.releaseId,
+        draft: true,
+      });
+      warning('Converted existing release to draft temporarily');
+    } catch (err: unknown) {
+      const apiErr = err as {
+        status?: number;
+        message?: string;
+      };
+      const isImmutable =
+        apiErr.status === 422 &&
+        (apiErr.message?.toLowerCase().includes('immutable') ?? false);
+
+      if (!isImmutable) {
+        // 其他错误，继续抛出
+        throw err;
+      }
+
+      // Immutable release → 删除并重建
+      warning(
+        `Release ${this.releaseId} is immutable and cannot be modified. ` +
+          'Deleting and recreating...',
+      );
+
+      // 如果删除失败，也继续抛出
+      await this.octokit.rest.repos.deleteRelease({
+        owner: this.owner,
+        repo: this.repoName,
+        release_id: this.releaseId,
+      });
+      warning('Deleted existing immutable release');
+
+      // 重建 release（仍用 draft 模式）— 复用 doCreate
+      const newId = await this.doCreate(releaseBody);
+      this.releaseId = newId;
+    }
+  }
+
+  /**
    * 发布 release（draft → published）
-   * 若 release 原本就是 published，转回 draft 后上传再 publish，保持 final 状态一致
    */
   async publishRelease(): Promise<void> {
     if (!this.needsPublish) return;
@@ -79,7 +119,7 @@ export class Release {
   /** 并发上传所有文件，任一失败则终止 */
   async uploadAll(files: string[]): Promise<Asset[]> {
     const results = await Promise.allSettled(
-      files.map(file => this.uploadAsset(file))
+      files.map(file => this.uploadAsset(file)),
     );
 
     const failed = results.filter(r => r.status === 'rejected');
@@ -215,17 +255,19 @@ export class Release {
     step(`Uploading file: ${filePath}`);
     const fileContent = fs.readFileSync(filePath);
 
-    const uploadResponse = await this.withRetry(() => this.octokit.rest.repos.uploadReleaseAsset({
-      owner: this.owner,
-      repo: this.repoName,
-      release_id: this.releaseId,
-      name: baseName,
-      data: fileContent as unknown as string,
-      headers: {
-        'content-type': 'application/octet-stream',
-        'content-length': fileContent.length,
-      },
-    }));
+    const uploadResponse = await this.withRetry(() =>
+      this.octokit.rest.repos.uploadReleaseAsset({
+        owner: this.owner,
+        repo: this.repoName,
+        release_id: this.releaseId,
+        name: baseName,
+        data: fileContent as unknown as string,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': fileContent.length,
+        },
+      }),
+    );
 
     const asset = uploadResponse.data as Asset;
     success(`Upload successful: ${baseName}`);
@@ -235,7 +277,10 @@ export class Release {
   }
 
   /** 指数退避重试（1s → 2s → 4s），最多 3 次 */
-  private async withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  private async withRetry<T>(
+    fn: () => Promise<T>,
+    maxRetries = 3,
+  ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -244,15 +289,21 @@ export class Release {
         lastError = err;
         if ((err as { status?: number })?.status === 422) {
           // 422 通常表示不可恢复的错误（如 immutable release），直接抛出不再重试
-          throw new Error(`上传失败（不可恢复）: ${(err as Error)?.message ?? err}`);
+          throw new Error(
+            `上传失败（不可恢复）: ${(err as Error)?.message ?? err}`,
+          );
         }
-        warning(`Upload failed (attempt ${attempt}/${maxRetries}): ${(err as Error)?.message ?? err}`);
+        warning(
+          `Upload failed (attempt ${attempt}/${maxRetries}): ${(err as Error)?.message ?? err}`,
+        );
         if (attempt < maxRetries) {
           const delay = Math.pow(2, attempt - 1) * 1000;
           await new Promise(resolve => setTimeout(resolve, delay));
         }
       }
     }
-    throw new Error(`上传失败，已重试 ${maxRetries} 次: ${(lastError as Error)?.message ?? lastError}`);
+    throw new Error(
+      `上传失败，已重试 ${maxRetries} 次: ${(lastError as Error)?.message ?? lastError}`,
+    );
   }
 }
