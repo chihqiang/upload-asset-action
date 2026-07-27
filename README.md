@@ -47,7 +47,7 @@ If you use a PAT (Personal Access Token) with `repo` scope, permissions are not 
 
 ### Example workflow
 
-> **Important**: GitHub enforces [immutable releases](https://docs.github.com/en/repositories/releasing-projects/managing-releases-in-a-repository) — once a release is published, assets cannot be uploaded to it. This action automatically creates releases as drafts, uploads assets, then publishes them to comply with this restriction. Therefore, trigger your workflow on **tag pushes** (`push: tags`) so this action creates the release, rather than on `release: [published]`.
+> **Important**: GitHub enforces [immutable releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) — once a release is published, assets cannot be uploaded to it. This action automatically creates releases as drafts, uploads assets, then publishes them to comply with this restriction. Therefore, trigger your workflow on **tag pushes** (`push: tags`) so this action creates the release, rather than on `release: [published]`.
 
 ```yaml
 name: Upload Release Assets

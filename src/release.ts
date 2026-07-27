@@ -37,7 +37,9 @@ export class Release {
    * 2a. Found + draft → ready to upload
    * 2b. Found + published → try converting to draft
    *     If immutable, throw a clear error (no destructive action)
-   * 3. Not found → ensure tag exists, then create release as draft
+   * 3. Not found → check if immutable releases are enabled
+   *     If enabled, throw a clear error guiding user to use tag push events
+   * 4. Otherwise → ensure tag exists, then create release as draft
    */
   async ensureRelease(releaseBody: string): Promise<number> {
     const existing = await this.getReleaseInfo();
@@ -48,6 +50,7 @@ export class Release {
       }
       this.needsPublish = true;
     } else {
+      await this.checkImmutableReleases();
       await this.ensureTag();
       this.releaseId = await this.doCreate(releaseBody);
       this.needsPublish = true;
@@ -55,6 +58,51 @@ export class Release {
     success(`Obtained Release ID ${this.releaseId}`);
     return this.releaseId;
   }
+
+  /**
+   * Check if immutable releases are enabled for this repository.
+   * Uses GET /repos/{owner}/{repo}/immutable-releases endpoint.
+   * If enabled, throws a user-friendly error guiding them to use tag push events.
+   * If the API call fails (permission, network, etc.), logs a warning and continues.
+   */
+  private async checkImmutableReleases(): Promise<void> {
+    let immutableEnabled = false;
+    try {
+      const { data } = await this.octokit.request(
+        'GET /repos/{owner}/{repo}/immutable-releases',
+        { owner: this.owner, repo: this.repoName },
+      );
+      immutableEnabled = data.enabled === true;
+    } catch (err: unknown) {
+      // 404 means the setting is not enabled; any other error (permission, network)
+      // should not block the action — warn and continue
+      const httpError = err as { status?: number; message?: string };
+      if (httpError.status !== 404) {
+        warning(
+          `Unable to check immutable releases setting: ${httpError.message ?? err}. ` +
+          'Proceeding with release creation.',
+        );
+      }
+      return;
+    }
+
+    if (immutableEnabled) {
+      throw new Error(
+        `This repository has immutable releases enabled. ` +
+        `Creating a new release via the API is not permitted because once published, ` +
+        `the release and its assets cannot be modified or re-uploaded. ` +
+        `\n\n` +
+        `Please change your workflow to trigger on "push: tags" events so that GitHub ` +
+        `automatically creates the release from the tag, then run this action again ` +
+        `to upload assets. ` +
+        `\n\n` +
+        `Alternatively, manually create a draft release on GitHub at:\n` +
+        `https://github.com/${this.owner}/${this.repoName}/releases/new?tag=${this.tag}\n` +
+        `and re-run this workflow.`,
+      );
+    }
+  }
+
 
   /**
    * Try to convert an existing published release back to draft.

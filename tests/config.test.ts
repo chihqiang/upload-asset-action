@@ -4,7 +4,7 @@ import { Config } from '../src/config';
 vi.mock('@actions/core', () => {
   const mockGetInput = vi.fn();
   const mockSetFailed = vi.fn();
-  // 保留原始 info 等，让 log.ts 能正常导入
+  // Keep original info/exports so log.ts imports normally
   const mockInfo = vi.fn();
   const mockWarning = vi.fn();
   const mockError = vi.fn();

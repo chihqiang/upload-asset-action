@@ -8,7 +8,7 @@ import { info, warning } from './log';
 export class Collector {
   /** 收集所有需上传的文件列表 */
   async collect(): Promise<string[]> {
-    // 从 input 和环境变量获取文件列表
+    // List files from input and environment variables
     const filesInput = core.getInput('files');
     const envFiles = process.env.GOBUILD_FILES?.split(/\s+/).filter(f => f.trim()) || [];
     const inputFiles = filesInput.split(/\s+/).filter(f => f.trim() !== '');
@@ -46,7 +46,7 @@ export class Collector {
           }
         }
       } else {
-        // 非通配符路径直接加入
+        // Add non-glob paths directly
         if (!seen.has(pattern)) {
           seen.add(pattern);
           files.push(pattern);
