@@ -87,42 +87,17 @@ describe('Release', () => {
       });
     });
 
-    it('should delete and recreate when existing release is immutable', async () => {
-      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease, deleteRef, getRef, getRepo, createRef } = mockOctokit();
+    it('should throw a clear error when existing release is immutable', async () => {
+      const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
-      // updateRelease 因 immutable 失败
       updateRelease.mockRejectedValue({
         status: 422,
         message: 'Validation Failed: state cannot be changed when release is immutable',
       });
-      deleteRelease.mockResolvedValue({});
-      deleteRef.mockResolvedValue({});
-      // ensureTag 需要的 mock：tag 已不存在（404），然后取默认分支、创建 tag ref
-      getRef
-        .mockRejectedValueOnce({ status: 404 }) // tag 不存在
-        .mockResolvedValueOnce({ data: { object: { sha: 'abc123' } } }); // 默认分支 ref
-      getRepo.mockResolvedValue({ data: { default_branch: 'main' } });
-      createRef.mockResolvedValue({});
-      createRelease.mockResolvedValue({ data: { id: 99 } });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
-      const id = await release.ensureRelease('my body');
-
-      // 应得到新的 release ID
-      expect(id).toBe(99);
-      // 应删除旧的 immutable release
-      expect(deleteRelease).toHaveBeenCalledWith({
-        owner: 'owner', repo: 'repo', release_id: 42,
-      });
-      // 应删除 git tag（清除 tag_name 的 immutable 标记）
-      expect(deleteRef).toHaveBeenCalledWith({
-        owner: 'owner', repo: 'repo', ref: 'tags/v1.0.0',
-      });
-      // 应重建 tag
-      expect(createRef).toHaveBeenCalled();
-      // 应创建新的 draft release
-      expect(createRelease).toHaveBeenCalledWith(
-        expect.objectContaining({ draft: true }),
+      await expect(release.ensureRelease('my body')).rejects.toThrow(
+        'immutable',
       );
     });
 
@@ -237,43 +212,20 @@ describe('Release', () => {
       });
     });
 
-    it('should publish after immutable delete+recreate', async () => {
-      const { octokit, getReleaseByTag, updateRelease, deleteRelease, createRelease, deleteRef, getRef, getRepo, createRef } = mockOctokit();
+    it('should throw on immutable release, not publish', async () => {
+      const { octokit, getReleaseByTag, updateRelease } = mockOctokit();
       getReleaseByTag.mockResolvedValue({ data: { id: 42, draft: false } });
-      // 第一次 updateRelease（转 draft）失败，第二次（publish）成功
-      updateRelease
-        .mockRejectedValueOnce({
-          status: 422,
-          message: 'state cannot be changed when release is immutable',
-        })
-        .mockResolvedValue({});
-      deleteRelease.mockResolvedValue({});
-      deleteRef.mockResolvedValue({});
-      getRef
-        .mockRejectedValueOnce({ status: 404 }) // tag 不存在
-        .mockResolvedValueOnce({ data: { object: { sha: 'abc123' } } }); // 默认分支 ref
-      getRepo.mockResolvedValue({ data: { default_branch: 'main' } });
-      createRef.mockResolvedValue({});
-      createRelease.mockResolvedValue({ data: { id: 99 } });
+      updateRelease.mockRejectedValue({
+        status: 422,
+        message: 'state cannot be changed when release is immutable',
+      });
 
       const release = new Release(octokit, 'owner', 'repo', 'v1.0.0');
-      await release.ensureRelease('body');
-      await release.publishRelease();
+      await expect(release.ensureRelease('body')).rejects.toThrow('immutable');
 
-      // updateRelease 被调用两次：转 draft（失败），publish 新 release（成功）
-      expect(updateRelease).toHaveBeenCalledTimes(2);
-      // 第一次尝试转 draft（失败，触发 delete+recreate）
-      expect(updateRelease).toHaveBeenNthCalledWith(1, {
-        owner: 'owner', repo: 'repo', release_id: 42, draft: true,
-      });
-      // 第二次 publish 新的 release
-      expect(updateRelease).toHaveBeenNthCalledWith(2, {
-        owner: 'owner', repo: 'repo', release_id: 99, draft: false,
-      });
-      expect(deleteRelease).toHaveBeenCalledTimes(1);
-      expect(deleteRef).toHaveBeenCalledWith({
-        owner: 'owner', repo: 'repo', ref: 'tags/v1.0.0',
-      });
+      // publishRelease 不应执行
+      await release.publishRelease();
+      expect(updateRelease).toHaveBeenCalledTimes(1); // 仅转 draft 那次
     });
   });
 

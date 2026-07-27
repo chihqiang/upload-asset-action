@@ -41,7 +41,7 @@ export class Release {
     if (existing) {
       this.releaseId = existing.id;
       if (!existing.draft) {
-        await this.tryConvertToDraft(releaseBody);
+        await this.tryConvertToDraft();
       }
       this.needsPublish = true;
     } else {
@@ -55,9 +55,9 @@ export class Release {
 
   /**
    * 尝试将已发布的 release 转回 draft
-   * 如果 release 是 immutable（不可变），删除并重建
+   * 如果 release 是 immutable（不可变），抛出清晰错误，不做破坏性操作
    */
-  private async tryConvertToDraft(releaseBody: string): Promise<void> {
+  private async tryConvertToDraft(): Promise<void> {
     step('Converting existing release to draft for asset upload...');
     try {
       await this.octokit.rest.repos.updateRelease({
@@ -81,39 +81,14 @@ export class Release {
         throw err;
       }
 
-      // Immutable release → 删除并重建
-      warning(
-        `Release ${this.releaseId} is immutable and cannot be modified. ` +
-          'Deleting and recreating...',
+      // Immutable release — 不能自动修改，给出清晰指导
+      throw new Error(
+        `Release ${this.releaseId} for tag "${this.tag}" is immutable and cannot be modified via API. ` +
+          `This action cannot upload assets to an existing immutable release. ` +
+          `Please change your workflow to trigger on "push: tags" instead of "release: [published]", ` +
+          `so this action creates the release from scratch. ` +
+          `Alternatively, manually delete the existing release for tag "${this.tag}" and re-run.`,
       );
-
-      // 1. 删除旧 release（如果失败则继续抛出）
-      await this.octokit.rest.repos.deleteRelease({
-        owner: this.owner,
-        repo: this.repoName,
-        release_id: this.releaseId,
-      });
-      warning('Deleted existing immutable release');
-
-      // 2. 删除 git tag，否则 tag_name 会被标记 "used by an immutable release"
-      try {
-        await this.octokit.rest.git.deleteRef({
-          owner: this.owner,
-          repo: this.repoName,
-          ref: `tags/${this.tag}`,
-        });
-        warning(`Deleted existing tag "${this.tag}"`);
-      } catch (tagErr: unknown) {
-        const tagHttp = tagErr as { status?: number };
-        if (tagHttp.status !== 404) throw tagErr;
-      }
-
-      // 3. 重建 tag（基于默认分支最新 commit）
-      await this.ensureTag();
-
-      // 4. 重建 release（仍用 draft 模式）
-      const newId = await this.doCreate(releaseBody);
-      this.releaseId = newId;
     }
   }
 
