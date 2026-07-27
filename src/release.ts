@@ -320,6 +320,8 @@ export class Release {
     const fileContent = fs.readFileSync(filePath);
 
     const uploadResponse = await this.withRetry(() =>
+      // Buffer (from readFileSync) is a valid ArrayBufferView and works
+      // directly with Octokit's underlying request pipeline.
       this.octokit.rest.repos.uploadReleaseAsset({
         owner: this.owner,
         repo: this.repoName,

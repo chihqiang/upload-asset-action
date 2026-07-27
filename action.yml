@@ -27,7 +27,6 @@ outputs:
   download_urls:
     description: "Download URLs of uploaded assets, one per line"
 runs:
-
   using: 'node20'
   main: 'dist/index.js'
 branding:

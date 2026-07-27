@@ -3,10 +3,10 @@ import { glob } from 'glob';
 import { info, warning } from './log';
 
 /**
- * 文件收集器，支持 glob 通配符展开
+ * File collector with glob pattern expansion support.
  */
 export class Collector {
-  /** 收集所有需上传的文件列表 */
+  /** Collect all files that need to be uploaded */
   async collect(): Promise<string[]> {
     // List files from input and environment variables
     const filesInput = core.getInput('files');
@@ -21,12 +21,12 @@ export class Collector {
     return this.expandGlob(allFiles);
   }
 
-  /** 判断是否包含通配符 */
+  /** Check if the pattern contains glob wildcards */
   private isGlob(pattern: string): boolean {
     return pattern.includes('*') || pattern.includes('?') || pattern.includes('[');
   }
 
-  /** 展开通配符为文件列表（自动去重） */
+  /** Expand glob patterns into file list (with deduplication) */
   private async expandGlob(patterns: string[]): Promise<string[]> {
     const files: string[] = [];
     const seen = new Set<string>();

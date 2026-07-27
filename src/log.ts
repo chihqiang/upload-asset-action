@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 
-// 日志工具，统一输出格式
+// Logging utilities with unified output format
 export const info = core.info;
 export const warning = core.warning;
 export const error = core.error;
